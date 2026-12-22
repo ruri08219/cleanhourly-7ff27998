@@ -1,4 +1,6 @@
-// Entrypoint: the grader runs `node /bot/main.ts`.
-import { main } from './strategy.ts';
+// Undertow entrypoint: hand control straight to the strategy module,
+// which owns the bar loop, lot bookkeeping, and order placement.
+import { main as runUndertow } from './strategy.ts';
 
-await main();
+const undertowRun: Promise<void> = runUndertow();
+await undertowRun;
