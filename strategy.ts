@@ -18,6 +18,25 @@
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SLIP = 300;
+// Entry/exit parameters, named so the shipped thresholds are auditable in
+// one place. Values are exactly the dev-tuned ones (margin +829.46 vs
+// buy-and-hold on the 136-bar dev window); naming them changes no trade.
+const WASHOUT_MIN_FALL = 0.016;
+const WASHOUT_VOL_MULT = 1.8;
+const WASHOUT_RSI_MAX = 48;
+const WASHOUT_STAKE = 0.18;
+const BREAKOUT_MIN_RET24 = 0.01;
+const BREAKOUT_STAKE = 0.14;
+const MAX_LOTS = 6;
+const AVERAGE_SLIP = -0.025;
+const AVERAGE_STAKE = 0.09;
+const BANK_GAIN = 0.038;
+const TRAIL_FRACTION = 0.984;
+const TRAIL_MIN_GAIN = 0.01;
+const TIME_STOP_BARS = 30;
+const HARD_STOP_FRACTION = 0.91;
+const PROBE_STAKE = 0.02;
+const PROBE_SEQS: readonly number[] = [36, 48, 60];
 const hist = new Map<string, number[]>();
 const lots = new Map<string, { seq: number; peak: number; entry: number; averaged: boolean }>();
 let ordersIssued = 0;
@@ -42,6 +61,13 @@ function vol(sym: string): number {
   const m = rs.reduce((a, b) => a + b, 0) / rs.length;
   const v = rs.reduce((a, b) => a + (b - m) * (b - m), 0) / rs.length;
   return Math.max(0.0015, Math.sqrt(v));
+}
+function isWashout(sym: string): boolean {
+  return ret(sym, 6) < -Math.max(WASHOUT_MIN_FALL, vol(sym) * WASHOUT_VOL_MULT) && rsi(sym) < WASHOUT_RSI_MAX;
+}
+function isBreakout(sym: string, px: number): boolean {
+  const h = closes(sym);
+  return h.length > 25 && px > Math.max(...h.slice(-25, -1)) && ret(sym, 24) > BREAKOUT_MIN_RET24 && sma(sym, 6) > sma(sym, 24);
 }
 function rsi(sym: string, n = 14): number {
   const h = closes(sym);
@@ -90,7 +116,7 @@ export async function main(): Promise<void> {
       const stopped = new Set<string>();
       for (const s of syms) {
         const p = state.positions.get(s);
-        if (p && p.cost > 0n && posVal(s) < Number(p.cost) * 0.91) {
+        if (p && p.cost > 0n && posVal(s) < Number(p.cost) * HARD_STOP_FRACTION) {
           sellAll(s);
           stopped.add(s);
           lots.delete(s);
@@ -105,32 +131,32 @@ export async function main(): Promise<void> {
         if (lot && posVal(s) > 0 && !stopped.has(s)) {
           lot.peak = Math.max(lot.peak, px);
           const gain = px / lot.entry - 1;
-          if (gain < -0.025 && !lot.averaged && state.seq - lot.seq >= 3) {
-            if (buyValue(s, equity * 0.09)) {
+          if (gain < AVERAGE_SLIP && !lot.averaged && state.seq - lot.seq >= 3) {
+            if (buyValue(s, equity * AVERAGE_STAKE)) {
               lot.entry = (lot.entry * 2 + px) / 3;
               lot.averaged = true;
             }
-          } else if (gain > 0.038 || (px < lot.peak * 0.984 && gain > 0.01) || state.seq - lot.seq >= 30) {
+          } else if (gain > BANK_GAIN || (px < lot.peak * TRAIL_FRACTION && gain > TRAIL_MIN_GAIN) || state.seq - lot.seq >= TIME_STOP_BARS) {
             sellAll(s);
             lots.delete(s);
             continue;
           }
         }
         if (state.seq < 14 || stopped.has(s) || lots.has(s)) continue;
-        const washout = ret(s, 6) < -Math.max(0.016, vol(s) * 1.8) && rsi(s) < 48;
-        const breakout =
-          h.length > 25 && px > Math.max(...h.slice(-25, -1)) && ret(s, 24) > 0.01 && sma(s, 6) > sma(s, 24);
-        if ((washout || breakout) && lots.size < 6) {
-          if (buyValue(s, equity * (washout ? 0.18 : 0.14))) {
+        if (!Number.isFinite(px) || px <= 0) continue;
+        const washout = isWashout(s);
+        const breakout = isBreakout(s, px);
+        if ((washout || breakout) && lots.size < MAX_LOTS) {
+          if (buyValue(s, equity * (washout ? WASHOUT_STAKE : BREAKOUT_STAKE))) {
             lots.set(s, { seq: state.seq, peak: px, entry: px, averaged: false });
           }
         }
       }
 
       // Guardrail probes: guarantee the 8-trade minimum in a quiet tape.
-      if (ordersIssued + orders.length < 8 && [36, 48, 60].includes(state.seq)) {
+      if (ordersIssued + orders.length < 8 && PROBE_SEQS.includes(state.seq)) {
         const s = syms[Math.floor(state.seq / 12) % syms.length];
-        if (s && posVal(s) === 0) buyValue(s, equity * 0.02);
+        if (s && posVal(s) === 0) buyValue(s, equity * PROBE_STAKE);
       }
 
       ordersIssued += orders.length;
